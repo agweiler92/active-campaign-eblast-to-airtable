@@ -1,0 +1,57 @@
+name: Inspect Nov 23-29 Newsletter Exceptions
+on:
+  push:
+    branches:
+      - codex/newsletter-catchup-20261130
+    paths:
+      - .github/workflows/inspect-newsletter-exceptions-20261130.yml
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Summarize exception types without logging record details
+        env:
+          ACTIVECAMPAIGN_API_URL: ${{ secrets.ACTIVECAMPAIGN_API_URL }}
+          ACTIVECAMPAIGN_API_KEY: ${{ secrets.ACTIVECAMPAIGN_API_KEY }}
+          AIRTABLE_TOKEN: ${{ secrets.AIRTABLE_TOKEN }}
+          AIRTABLE_BASE_ID: ${{ secrets.AIRTABLE_BASE_ID }}
+          AIRTABLE_TABLE_NAME: ${{ secrets.AIRTABLE_TABLE_NAME }}
+        run: |
+          python - <<'PY'
+          import contextlib
+          import csv
+          import io
+          import sys
+          from newsletter_reporting import aggregate_dry_run as aggregation
+          
+          sys.argv = ["aggregate_dry_run.py", "--start-date", "2026-11-23", "--end-date", "2026-11-29"]
+          try:
+              with contextlib.redirect_stdout(io.StringIO()):
+                  aggregation.main()
+          except Exception as exc:
+              print("INSPECTION_STOPPED " + type(exc).__name__)
+              raise SystemExit(1)
+          with aggregation.OUTPUT.open(newline="", encoding="utf-8") as file:
+              rows = list(csv.DictReader(file))
+          print("NO_MATCHING_SENT_NEWSLETTER " + str(sum(int(r["campaigns_count"]) == 0 for r in rows)))
+          print("MISSING_SUBSCRIBER_OR_OPEN_METRICS " + str(sum(
+              "REVIEW" in r["proposed_subscribers"] or "REVIEW" in r["proposed_total_opens"] for r in rows)))
+          print("DUPLICATE_CLICK_LINKS " + str(sum(r["click_reporting_status"] == "REVIEW_DUPLICATE_LINKS" for r in rows)))
+          print("MISSING_CLICK_REPORT_LINKS " + str(sum(r["click_reporting_status"] == "REVIEW_MISSING_LINKS" for r in rows)))
+          print("AD_PRESENT_WITHOUT_CLICK_REPORT " + str(sum(
+              "URL appears in saved email HTML but has no click-report row" in r["missing_link_review"] for r in rows)))
+          print("AD_PRESENCE_UNVERIFIED " + str(sum(
+              "could not verify whether URL was included" in r["missing_link_review"] for r in rows)))
+          print("READ_ONLY_EXCEPTION_INSPECTION_COMPLETE")
+          
+          PY
