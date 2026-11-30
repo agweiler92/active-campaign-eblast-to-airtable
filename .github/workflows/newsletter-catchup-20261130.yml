@@ -1,0 +1,87 @@
+name: Newsletter Metrics Catch-up Nov 23-29
+on:
+  push:
+    branches:
+      - codex/newsletter-catchup-20261130
+    paths:
+      - .github/workflows/newsletter-catchup-20261130.yml
+permissions:
+  contents: read
+concurrency:
+  group: weekly-newsletter-metrics
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Update last week and verify Airtable without logging record contents
+        env:
+          ACTIVECAMPAIGN_API_URL: ${{ secrets.ACTIVECAMPAIGN_API_URL }}
+          ACTIVECAMPAIGN_API_KEY: ${{ secrets.ACTIVECAMPAIGN_API_KEY }}
+          AIRTABLE_TOKEN: ${{ secrets.AIRTABLE_TOKEN }}
+          AIRTABLE_BASE_ID: ${{ secrets.AIRTABLE_BASE_ID }}
+          AIRTABLE_TABLE_NAME: ${{ secrets.AIRTABLE_TABLE_NAME }}
+        run: |
+          python - <<'PY'
+          import contextlib
+          import io
+          import sys
+          from newsletter_reporting import aggregate_dry_run as aggregation
+          
+          sys.argv = ["aggregate_dry_run.py", "--start-date", "2026-11-23", "--end-date", "2026-11-29", "--write", "--yes"]
+          try:
+              with contextlib.redirect_stdout(io.StringIO()):
+                  aggregation.main()
+          except Exception as exc:
+              print("Newsletter catch-up stopped: " + type(exc).__name__)
+              raise SystemExit(1)
+          print("Reporting window: 2026-11-23 through 2026-11-29")
+          import csv
+          from collections import Counter
+          from pathlib import Path
+          import airtable
+          
+          path = Path("newsletter_reporting/newsletter_aggregation_dry_run.csv")
+          with path.open(newline="", encoding="utf-8") as handle:
+              rows = list(csv.DictReader(handle))
+          counts = Counter(row["write_status"] for row in rows)
+          written = [r for r in rows if r["write_status"].startswith("WRITTEN")]
+          failed = sum(n for status, n in counts.items() if status.startswith("WRITE FAILED"))
+          held = counts["WRITTEN - CLICKS HELD FOR REVIEW"]
+          skipped = len(rows) - len(written) - failed
+          print(f"Report rows: {len(rows)}")
+          print(f"Records updated: {len(written)}")
+          print(f"Complete click totals: {counts['WRITTEN']}")
+          print(f"Click totals held for review: {held}")
+          print(f"Rows skipped for review: {skipped}")
+          print(f"Update failures: {failed}")
+          verified_count = 0
+          for row in written:
+              current = airtable.table.get(row["record_id"]).get("fields", {})
+              expected = {
+                  "Subscribers": int(row["proposed_subscribers"]),
+                  "Total Opens": int(row["proposed_total_opens"]),
+              }
+              if row["write_status"] == "WRITTEN":
+                  expected["Total Clicks"] = int(row["proposed_total_clicks"])
+                  expected["Click Sync Date"] = row["click_sync_date_proposed"]
+              if not all(current.get(key) == value for key, value in expected.items()):
+                  raise SystemExit("Airtable read-back verification failed")
+              verified_count += 1
+          print(f"Airtable records verified: {verified_count}")
+          if failed:
+              raise SystemExit("One or more Airtable updates failed")
+          if not rows or not written:
+              raise SystemExit("No newsletter records were updated; inspection required")
+          if held or skipped:
+              print("::warning::Some newsletter metrics require review; uncertain metrics were preserved")
+          
+          PY
