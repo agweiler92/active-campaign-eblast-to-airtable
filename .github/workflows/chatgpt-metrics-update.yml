@@ -1,0 +1,138 @@
+name: ChatGPT Newsletter and Eblast Updates
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/metrics-update-request.json
+
+permissions:
+  contents: read
+
+jobs:
+  eblast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: weekly-eblast-metrics
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Validate ChatGPT reporting request
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from datetime import date, datetime, timedelta
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          
+          request = json.loads(Path(".github/metrics-update-request.json").read_text())
+          if request.get("action") != "update_newsletter_and_eblast":
+              raise SystemExit("Unrecognized metrics request")
+          start = date.fromisoformat(request["start_date"])
+          end = date.fromisoformat(request["end_date"])
+          today = datetime.now(ZoneInfo("America/Los_Angeles")).date()
+          expected_start = today - timedelta(days=today.weekday() + 7)
+          if (start, end) != (expected_start, expected_start + timedelta(days=6)):
+              raise SystemExit("Request must target the most recently completed Monday-Sunday week")
+          requested = datetime.fromisoformat(request["requested_at"].replace("Z", "+00:00"))
+          if requested.tzinfo is None:
+              raise SystemExit("Request timestamp must include timezone")
+          age = (datetime.now(ZoneInfo("UTC")) - requested).total_seconds()
+          if not -300 <= age <= 86400:
+              raise SystemExit("Request is stale or future-dated")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              handle.write(f"REPORT_START={start}\nREPORT_END={end}\n")
+          print(f"Validated reporting window: {start} through {end}")
+          
+          PY
+      - run: pip install -r requirements.txt
+      - name: Test eblast safeguards
+        run: python -m unittest discover -s tests -v
+      - name: Update and verify eblast metrics
+        env:
+          ACTIVECAMPAIGN_API_URL: ${{ secrets.ACTIVECAMPAIGN_API_URL }}
+          ACTIVECAMPAIGN_API_KEY: ${{ secrets.ACTIVECAMPAIGN_API_KEY }}
+          AIRTABLE_TOKEN: ${{ secrets.AIRTABLE_TOKEN }}
+          AIRTABLE_BASE_ID: ${{ secrets.AIRTABLE_BASE_ID }}
+          AIRTABLE_TABLE_NAME: ${{ secrets.AIRTABLE_TABLE_NAME }}
+        run: python sync_campaigns.py --start-date "$REPORT_START" --end-date "$REPORT_END" --write
+
+  newsletter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: weekly-newsletter-metrics
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Validate ChatGPT reporting request
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from datetime import date, datetime, timedelta
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          
+          request = json.loads(Path(".github/metrics-update-request.json").read_text())
+          if request.get("action") != "update_newsletter_and_eblast":
+              raise SystemExit("Unrecognized metrics request")
+          start = date.fromisoformat(request["start_date"])
+          end = date.fromisoformat(request["end_date"])
+          today = datetime.now(ZoneInfo("America/Los_Angeles")).date()
+          expected_start = today - timedelta(days=today.weekday() + 7)
+          if (start, end) != (expected_start, expected_start + timedelta(days=6)):
+              raise SystemExit("Request must target the most recently completed Monday-Sunday week")
+          requested = datetime.fromisoformat(request["requested_at"].replace("Z", "+00:00"))
+          if requested.tzinfo is None:
+              raise SystemExit("Request timestamp must include timezone")
+          age = (datetime.now(ZoneInfo("UTC")) - requested).total_seconds()
+          if not -300 <= age <= 86400:
+              raise SystemExit("Request is stale or future-dated")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              handle.write(f"REPORT_START={start}\nREPORT_END={end}\n")
+          print(f"Validated reporting window: {start} through {end}")
+          
+          PY
+      - run: pip install -r requirements.txt
+      - name: Update and verify newsletter metrics
+        env:
+          ACTIVECAMPAIGN_API_URL: ${{ secrets.ACTIVECAMPAIGN_API_URL }}
+          ACTIVECAMPAIGN_API_KEY: ${{ secrets.ACTIVECAMPAIGN_API_KEY }}
+          AIRTABLE_TOKEN: ${{ secrets.AIRTABLE_TOKEN }}
+          AIRTABLE_BASE_ID: ${{ secrets.AIRTABLE_BASE_ID }}
+          AIRTABLE_TABLE_NAME: ${{ secrets.AIRTABLE_TABLE_NAME }}
+        run: |
+          python - <<'PY'
+          import contextlib
+          import io
+          import os
+          import sys
+          from newsletter_reporting import aggregate_dry_run as aggregation
+          import verify_newsletter
+
+          sys.argv = ["aggregate_dry_run.py", "--start-date", os.environ["REPORT_START"], "--end-date", os.environ["REPORT_END"], "--write", "--yes"]
+          try:
+              with contextlib.redirect_stdout(io.StringIO()):
+                  aggregation.main()
+          except Exception as exc:
+              print("Newsletter update stopped: " + type(exc).__name__)
+              raise SystemExit(1)
+          print("Reporting window: " + os.environ["REPORT_START"] + " through " + os.environ["REPORT_END"])
+          verify_newsletter.main()
+          PY
