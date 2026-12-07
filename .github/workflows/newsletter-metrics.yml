@@ -1,10 +1,7 @@
 name: Weekly Newsletter Metrics Sync
 
 on:
-  schedule:
-    # Tuesday retries keep the same completed Monday-Sunday reporting window.
-    - cron: "15 8,9 * * 1,2"
-      timezone: "America/Los_Angeles"
+  # ChatGPT owns the recurring schedule; this workflow is a manual fallback.
   workflow_dispatch:
     inputs:
       run_mode:
