@@ -8,6 +8,7 @@ import sys
 import argparse
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from urllib.parse import parse_qs, urlencode, urlparse, unquote
 
 import requests
@@ -19,7 +20,7 @@ if str(ROOT) not in sys.path:
 import activecampaign
 import airtable
 
-TODAY = date.today()
+TODAY = datetime.now(ZoneInfo("America/Los_Angeles")).date()
 
 # Default reporting period is the most recently completed Monday-Sunday week.
 # For example, a run on Monday, Nov 9 uses Nov 2-Nov 8.

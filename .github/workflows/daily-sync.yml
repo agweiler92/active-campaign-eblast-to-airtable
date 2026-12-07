@@ -1,38 +1,71 @@
-name: Daily ActiveCampaign Eblast Sync
+name: Weekly Dedicated Eblast Metrics Sync
 
 on:
   schedule:
-    - cron: "0 16 * * 1"
+    # Tuesday retries keep the same completed Monday-Sunday reporting window.
+    - cron: "7 8,9 * * 1,2"
+      timezone: "America/Los_Angeles"
   workflow_dispatch:
+    inputs:
+      run_mode:
+        description: Preview or update Airtable
+        type: choice
+        required: true
+        default: dry-run
+        options:
+          - dry-run
+          - write
+      start_date:
+        description: Optional reporting start (YYYY-MM-DD; supply with end_date)
+        type: string
+        required: false
+      end_date:
+        description: Optional reporting end (YYYY-MM-DD; supply with start_date)
+        type: string
+        required: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: weekly-eblast-metrics
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 30
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Run ActiveCampaign to Airtable sync
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Test eblast safeguards
+        run: python -m unittest discover -s tests -v
+      - name: Run eblast metrics sync
         env:
           ACTIVECAMPAIGN_API_URL: ${{ secrets.ACTIVECAMPAIGN_API_URL }}
           ACTIVECAMPAIGN_API_KEY: ${{ secrets.ACTIVECAMPAIGN_API_KEY }}
           AIRTABLE_TOKEN: ${{ secrets.AIRTABLE_TOKEN }}
           AIRTABLE_BASE_ID: ${{ secrets.AIRTABLE_BASE_ID }}
           AIRTABLE_TABLE_NAME: ${{ secrets.AIRTABLE_TABLE_NAME }}
+          RUN_MODE: ${{ inputs.run_mode || 'dry-run' }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
         run: |
-          python sync_campaigns.py
+          args=()
+          if [[ -n "$START_DATE" || -n "$END_DATE" ]]; then
+            if [[ -z "$START_DATE" || -z "$END_DATE" ]]; then
+              echo "Both reporting dates are required."
+              exit 1
+            fi
+            args+=(--start-date "$START_DATE" --end-date "$END_DATE")
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" || "$RUN_MODE" == "write" ]]; then
+            args+=(--write)
+          fi
+          python sync_campaigns.py "${args[@]}"

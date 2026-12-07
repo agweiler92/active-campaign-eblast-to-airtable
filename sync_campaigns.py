@@ -1,20 +1,12 @@
-from datetime import datetime, timedelta
+"""Match sent dedicated eblasts to existing insertions and verify every write."""
+import argparse
+from collections import Counter
+from datetime import date, datetime, timedelta
+import re
+from zoneinfo import ZoneInfo
 
-from activecampaign import (
-    get_all_campaigns,
-    is_dedicated_eblast,
-    extract_advertiser,
-    get_send_date,
-    get_campaign_metrics,
-    get_campaign_lists,
-    get_campaign_message
-)
-
-from airtable import (
-    get_all_records,
-    update_record,
-)
-
+import activecampaign
+import airtable
 
 SITE_MAPPING = {
     "Berkeleyside Sponsored Content Emails": "Berkeleyside",
@@ -24,388 +16,211 @@ SITE_MAPPING = {
 }
 
 
+def completed_week(today=None):
+    today = today or datetime.now(ZoneInfo("America/Los_Angeles")).date()
+    start = today - timedelta(days=today.weekday() + 7)
+    return start, start + timedelta(days=6)
+
+
+def as_list(value):
+    return [value] if isinstance(value, str) else (value or [])
+
+
 def get_list_names(campaign_id):
-    """Get the names of lists associated with a campaign."""
-
-    try:
-        data = get_campaign_lists(campaign_id)
-
-        relationships = data.get("campaignLists", [])
-
-        list_names = []
-
-        for relationship in relationships:
-
-            name = relationship.get("name")
-
-            if name:
-                list_names.append(name)
-
-        return list_names
-
-    except Exception as e:
-
-        print(
-            f"Could not retrieve lists for campaign "
-            f"{campaign_id}: {e}"
-        )
-
-        return []
+    data = activecampaign.get_campaign_lists(campaign_id)
+    names = []
+    for relationship in data.get("campaignLists", []):
+        name = relationship.get("name")
+        if not name and relationship.get("list"):
+            name = activecampaign.get_list(relationship["list"]).get("list", {}).get("name")
+        if name:
+            names.append(name)
+    return list(dict.fromkeys(names))
 
 
-def find_airtable_match(
-    records,
-    advertiser,
-    send_date,
-    list_names,
-):
-    """
-    Find an Airtable record matching:
-
-    Advertiser
-    Date
-    Site
-
-    Placement must contain "Dedicated Eblast".
-    """
-
-    site = None
-
-    for list_name in list_names:
-
-        if list_name in SITE_MAPPING:
-
-            site = SITE_MAPPING[list_name]
-
-            break
-
-    if not site:
-
+def find_airtable_match(records, advertiser, send_date, list_names):
+    sites = {SITE_MAPPING[name] for name in list_names if name in SITE_MAPPING}
+    if len(sites) != 1:
         return [], None
-
+    site = sites.pop()
     matches = []
-
     for record in records:
-
         fields = record.get("fields", {})
-
-        record_advertiser = fields.get("Advertiser")
-        record_date = fields.get("Date")
-        record_site = fields.get("Site")
-        placement = fields.get("Placement", [])
-
-        if isinstance(record_site, str):
-            record_site = [record_site]
-
-        if isinstance(placement, str):
-            placement = [placement]
-
-        if record_site is None:
-            record_site = []
-
-        if placement is None:
-            placement = []
-
-        if (
-            record_advertiser == advertiser
-            and record_date == send_date
-            and site in record_site
-            and "Dedicated Eblast" in placement
-        ):
+        if (str(fields.get("Advertiser") or "").strip() == str(advertiser or "").strip()
+            and fields.get("Date") == send_date
+            and site in as_list(fields.get("Site"))
+            and "Dedicated Eblast" in as_list(fields.get("Placement"))):
             matches.append(record)
-
     return matches, site
 
 
-if __name__ == "__main__":
+def campaign_date(campaign):
+    value = activecampaign.get_send_date(campaign)
+    try:
+        return date.fromisoformat(value) if value else None
+    except (ValueError, TypeError):
+        return None
 
-    print("=" * 80)
-    print("ACTIVE CAMPAIGN → AIRTABLE SYNC")
-    print("=" * 80)
-    print()
 
-    campaigns = get_all_campaigns()
+def validated_metrics(campaign):
+    """Missing fields are unknown, never silently converted into zeroes."""
+    raw = [campaign.get(key) for key in ("send_amt", "opens", "linkclicks")]
+    if any(value is None or value == "" or isinstance(value, bool) for value in raw):
+        return None
+    try:
+        numbers = [int(value) for value in raw]
+    except (ValueError, TypeError):
+        return None
+    if numbers[0] <= 0 or any(value < 0 for value in numbers):
+        return None
+    return dict(zip(("Subscribers", "Total Opens", "Total Clicks"), numbers))
 
-    airtable_records = get_all_records()
 
-    print(
-        f"ActiveCampaign campaigns: "
-        f"{len(campaigns)}"
-    )
+def planned_campaign_date(campaign):
+    suffix = str(campaign.get("name") or "").split("_", 2)
+    match = re.match(r"(\d{1,2})\.(\d{1,2})\.(\d{2}|\d{4})(?!\d)", suffix[2]) if len(suffix) == 3 else None
+    if not match:
+        return None
+    month, day, year = map(int, match.groups())
+    try:
+        return date(year + 2000 if year < 100 else year, month, day)
+    except ValueError:
+        return None
 
-    print(
-        f"Airtable records:         "
-        f"{len(airtable_records)}"
-    )
 
-    dedicated_campaigns = [
-        campaign
-        for campaign in campaigns
-        if is_dedicated_eblast(campaign)
-    ]
+def resolve_match(records, campaign, lists):
+    actual = campaign_date(campaign)
+    advertiser = activecampaign.extract_advertiser(campaign)
+    matches, site = find_airtable_match(records, advertiser, actual.isoformat(), lists)
+    planned = planned_campaign_date(campaign)
+    # A fallback must be close to the actual send and must identify one record.
+    # Conflicting actual/planned matches are held rather than choosing one.
+    if planned and planned != actual and abs((actual - planned).days) <= 7:
+        fallback, _ = find_airtable_match(records, advertiser, planned.isoformat(), lists)
+        matches = list({r["id"]: r for r in matches + fallback}.values())
+    return matches, site
 
-    print(
-        f"Dedicated Eblast campaigns: "
-        f"{len(dedicated_campaigns)}"
-    )
 
-    print()
+def metadata_fields(campaign):
+    """Return available metadata without blanking existing notes or URLs."""
+    message = activecampaign.get_campaign_message(campaign["id"])
+    subject = message.get("subject")
+    message_id = campaign.get("message_id") or message.get("messageid") or message.get("message")
+    fields = {}
+    if isinstance(subject, str) and subject.strip():
+        fields["Notes"] = subject
+    if str(message_id or "").isdigit() and str(campaign["id"]).isdigit():
+        fields["URL"] = ("https://cityside.bluelena.io/index.php?action=social"
+                         f"&c={campaign['id']}&m={message_id}")
+    return fields
 
-    updated = 0
-    unmatched = 0
-    missing_dates = 0
-    unknown_sites = 0
-    multiple_matches = 0
-    errors = 0
 
-    for campaign in dedicated_campaigns:
-
-        campaign_id = campaign.get("id")
-        campaign_name = campaign.get("name")
-
-        advertiser = extract_advertiser(campaign)
-
-        send_date = get_send_date(campaign)
-
-        metrics = get_campaign_metrics(campaign)
-
-        list_names = get_list_names(campaign_id)
-
-        print()
-        print("=" * 80)
-        print("CAMPAIGN")
-        print("-" * 80)
-
-        print(f"ID:           {campaign_id}")
-        print(f"Name:         {campaign_name}")
-        print(f"Advertiser:   {advertiser}")
-        print(f"Send Date:    {send_date}")
-        print(f"Lists:        {list_names}")
-
-        # -----------------------------------------------------------
-        # Skip campaigns without a send date
-        # -----------------------------------------------------------
-
-        if not send_date:
-
-            print()
-            print("⚠️  NO SEND DATE — SKIPPING")
-
-            missing_dates += 1
-
+def run_sync(start, end, write=False):
+    counts = Counter()
+    records = airtable.get_all_records()
+    campaigns = activecampaign.get_all_campaigns()
+    plan = []
+    for campaign in campaigns:
+        if not activecampaign.is_dedicated_eblast(campaign):
             continue
-
-        # -----------------------------------------------------------
-        # Skip campaigns older than 7 days
-        # -----------------------------------------------------------
-
-        from datetime import datetime, timedelta
-
-        cutoff_date = (
-            datetime.now().date() - timedelta(days=7)
-        ).isoformat()
-
-        if send_date < cutoff_date:
-
-            print()
-            print("⏭️  OLDER THAN 7 DAYS — SKIPPING")
-
+        counts["dedicated_campaigns"] += 1
+        if str(campaign.get("status")) != "5":
+            counts["not_sent"] += 1
             continue
-
-        # -----------------------------------------------------------
-        # Find Airtable match
-        # -----------------------------------------------------------
-
-        matches, site = find_airtable_match(
-            airtable_records,
-            advertiser,
-            send_date,
-            list_names,
-        )
-
-        print(
-            f"Airtable Site: {site}"
-        )
-
-        # -----------------------------------------------------------
-        # Unknown site
-        # -----------------------------------------------------------
-
-        if not site:
-
-            print()
-            print(
-                "⚠️  UNKNOWN ACTIVE CAMPAIGN LIST — SKIPPING"
-            )
-
-            unknown_sites += 1
-
+        sent_date = campaign_date(campaign)
+        if sent_date is None:
+            counts["missing_send_dates"] += 1
             continue
-
-        # -----------------------------------------------------------
-        # No match
-        # -----------------------------------------------------------
-
-        if not matches:
-
-            print()
-            print("❌ NO AIRTABLE MATCH — NOTHING UPDATED")
-
-            unmatched += 1
-
+        if not start <= sent_date <= end:
+            counts["outside_window"] += 1
             continue
-
-        # -----------------------------------------------------------
-        # Multiple matches
-        # -----------------------------------------------------------
-
-        if len(matches) > 1:
-
-            print()
-            print(
-                f"⚠️  MULTIPLE AIRTABLE MATCHES: "
-                f"{len(matches)}"
-            )
-
-            print(
-                "⚠️  NOTHING UPDATED FOR THIS CAMPAIGN"
-            )
-
-            multiple_matches += 1
-
+        counts["eligible_campaigns"] += 1
+        fields = validated_metrics(campaign)
+        if fields is None:
+            counts["invalid_metrics"] += 1
             continue
-
-        # -----------------------------------------------------------
-        # Exactly one match
-        # -----------------------------------------------------------
-
-        record = matches[0]
-
-        record_id = record.get("id")
-
-        print()
-        print("✅ AIRTABLE MATCH FOUND")
-        print("-" * 80)
-
-        print(
-            f"Record ID:    {record_id}"
-        )
-
-        print(
-            f"Advertiser:   {advertiser}"
-        )
-
-        print(
-            f"Site:         {site}"
-        )
-
-        print(
-            f"Date:         {send_date}"
-        )
-
-        print()
-        print("UPDATING AIRTABLE:")
-        print(
-            f"Subscribers:  {metrics['subscribers']}"
-        )
-
-        print(
-            f"Total Opens:  {metrics['opens']}"
-        )
-
-        print(
-            f"Total Clicks: {metrics['clicks']}"
-        )
-    
-                # Get the campaign subject line
-        campaign_message = get_campaign_message(campaign["id"])
-        campaign_subject = campaign_message.get("subject", "")
-
-        # Build the ActiveCampaign/BlueLena campaign URL
-        campaign_url = (
-            f"https://cityside.bluelena.io/index.php"
-            f"?action=social&c={campaign['id']}&m={campaign['message_id']}"
-        )
-
-        # Fields to update
-        update_fields = {
-            "Subscribers": metrics["subscribers"],
-            "Total Opens": metrics["opens"],
-            "Total Clicks": metrics["clicks"],
-            "URL": campaign_url,
-            "Notes": campaign_subject,
-        }
-
-        # -----------------------------------------------------------
-        # Perform Airtable update
-        # -----------------------------------------------------------
-
         try:
-            update_record(
-                record_id,
-                update_fields,
-            )
+            lists = get_list_names(campaign["id"])
+            matches, site = resolve_match(records, campaign, lists)
+            if site is None:
+                counts["unknown_sites"] += 1
+                continue
+            if len(matches) != 1:
+                counts["unmatched" if not matches else "multiple_matches"] += 1
+                continue
+            metadata = metadata_fields(campaign)
+            if not metadata.get("Notes") or not metadata.get("URL"):
+                counts["metadata_incomplete"] += 1
+            plan.append((matches[0], fields, metadata))
+        except Exception as exc:
+            counts["source_errors"] += 1
+            print("Source lookup failed: " + type(exc).__name__)
 
-            print()
-            print("✅ AIRTABLE UPDATED SUCCESSFULLY")
+    targets = Counter(record["id"] for record, _, _ in plan)
+    for record, metrics, metadata in plan:
+        record_id = record["id"]
+        if targets[record_id] != 1:
+            counts["conflicting_campaigns"] += 1
+            continue
+        counts["matched_records"] += 1
+        if not write:
+            continue
+        try:
+            current = airtable.table.get(record_id).get("fields", {})
+            protected = ("Advertiser", "Date", "Site", "Placement")
+            if any(current.get(k) != record["fields"].get(k) for k in protected):
+                raise RuntimeError("Insertion changed since matching")
+            fields = dict(metrics)
+            if metadata.get("URL"):
+                fields["URL"] = metadata["URL"]
+            if metadata.get("Notes"):
+                subject = metadata["Notes"]
+                notes = current.get("Notes") or ""
+                fields["Notes"] = notes if subject in notes else (
+                    notes.rstrip() + "\nSubject: " + subject if notes.strip() else subject)
+            airtable.update_record(record_id, fields)
+            verified = airtable.table.get(record_id).get("fields", {})
+            if not all(verified.get(key) == value for key, value in fields.items()):
+                raise RuntimeError("Airtable read-back mismatch")
+            if any(verified.get(k) != current.get(k) for k in protected):
+                raise RuntimeError("Insertion fields changed during write")
+            counts["records_updated"] += 1
+            counts["records_verified"] += 1
+        except Exception as exc:
+            counts["write_or_verification_errors"] += 1
+            print("Airtable update/verification failed: " + type(exc).__name__)
 
-            updated += 1
+    for key in ("dedicated_campaigns", "not_sent", "missing_send_dates", "outside_window",
+                "eligible_campaigns", "invalid_metrics", "unknown_sites", "unmatched",
+                "multiple_matches", "conflicting_campaigns", "metadata_incomplete", "source_errors",
+                "matched_records", "records_updated", "records_verified", "write_or_verification_errors"):
+        print(f"{key}: {counts[key]}")
+    review = sum(counts[k] for k in ("invalid_metrics", "unknown_sites", "unmatched",
+                                    "multiple_matches", "conflicting_campaigns", "metadata_incomplete"))
+    if review:
+        print(f"::warning::{review} eblast matching/metadata exceptions require review")
+    failed = counts["source_errors"] or counts["write_or_verification_errors"]
+    if write and counts["eligible_campaigns"] and not counts["records_verified"]:
+        failed = True
+    return 1 if failed else 0
 
-        except Exception as e:
 
-            print()
-            print("❌ AIRTABLE UPDATE FAILED")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--start-date", type=date.fromisoformat)
+    parser.add_argument("--end-date", type=date.fromisoformat)
+    parser.add_argument("--write", action="store_true", help="Enable verified Airtable updates")
+    args = parser.parse_args(argv)
+    if (args.start_date is None) != (args.end_date is None):
+        parser.error("--start-date and --end-date must be supplied together")
+    start, end = completed_week() if args.start_date is None else (args.start_date, args.end_date)
+    today = datetime.now(ZoneInfo("America/Los_Angeles")).date()
+    if start > end or end >= today:
+        parser.error("Reporting dates must be ordered and entirely before today")
+    print(f"Reporting window: {start} through {end}")
+    print("Airtable writes: " + ("ENABLED" if args.write else "DISABLED"))
+    return run_sync(start, end, args.write)
 
-            print(
-                f"Error: {e}"
-            )
 
-            errors += 1
-
-    # ---------------------------------------------------------------
-    # Summary
-    # ---------------------------------------------------------------
-
-    print()
-    print()
-    print("=" * 80)
-    print("SYNC SUMMARY")
-    print("=" * 80)
-
-    print(
-        f"Dedicated Eblasts:      "
-        f"{len(dedicated_campaigns)}"
-    )
-
-    print(
-        f"Records updated:        "
-        f"{updated}"
-    )
-
-    print(
-        f"Unmatched:              "
-        f"{unmatched}"
-    )
-
-    print(
-        f"Missing send dates:     "
-        f"{missing_dates}"
-    )
-
-    print(
-        f"Unknown sites:          "
-        f"{unknown_sites}"
-    )
-
-    print(
-        f"Multiple matches:       "
-        f"{multiple_matches}"
-    )
-
-    print(
-        f"Update errors:          "
-        f"{errors}"
-    )
-
-    print()
-    print("=" * 80)
+if __name__ == "__main__":
+    raise SystemExit(main())
